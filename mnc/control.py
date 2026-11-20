@@ -459,7 +459,9 @@ class Controller():
 
         logger.info('Starting X-engine and configuring for visibilities.')
         # Pass etcdhost so GPU-side start_pipeline does not use its hardcoded default.
+        logger.info('start_xengine: launching pipelines with etcdhost=%s' % self.etcdhost)
         for pl in self.pcontroller.pipelines:
+            logger.info('start_xengine: start_pipeline host=%s xid=%s etcdhost=%s' % (pl.host, pl.pipeline_id, self.etcdhost))
             pl.corr_interface.send_command(
                 pl.host,
                 cmd='start_pipeline',
