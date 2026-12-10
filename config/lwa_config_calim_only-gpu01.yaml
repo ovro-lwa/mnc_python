@@ -1,7 +1,7 @@
 # configuration of etcd server for monitor and control
 
 etcd:
-    host: "etcdv3service"  # standard service location
+    host: "etcdv3"  # standard service location
     #host: "lxdlwacr"  # temporary service location
     port: "2379"
 
