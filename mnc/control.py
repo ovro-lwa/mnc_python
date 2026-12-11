@@ -359,7 +359,7 @@ class Controller():
     def control_bf(self, num=1, coord=None, coordtype='celestial', targetname=None,
                    track=True, uvweight: Union[str, Callable[[float], float]]='core',
                    flag_ants: Union[str, List[str]]='caltable',
-                   beam_gain=1, duration=0, tiptilt=False):
+                   beam_gain=1, duration=0, tiptilt=False, tiptilt_grace_sec=None):
         """ Point and track beamformers.
         num refers to the beamformer number (1 through 8).
         If track=True, target is treated as celestial coords or by target name
@@ -371,6 +371,9 @@ class Controller():
         duration is time to track in seconds (0 means 12 hrs).
         tiptilt defaults to False and tracks without a tip-tilt shift.  Set
         it True to apply a published map for each subband, when one is available.
+        tiptilt_grace_sec is how long a subband keeps its last good correction
+        after its map stops being usable.  None uses
+        conf['xengines']['tiptilt_grace_sec'] when set, else 600 s.
         target can be:
          - source name ('zenith', 'sun') or
          - tuple of (ra, dec) in (hourangle, degrees).
@@ -425,10 +428,15 @@ class Controller():
         # track
         if track:
             t = xengine_beamformer_control.BeamTracker(self.bfc[num], update_interval=self.conf['xengines']['update_interval'])
+            if tiptilt_grace_sec is None:
+                tiptilt_grace_sec = self.conf['xengines'].get(
+                    'tiptilt_grace_sec', xengine_beamformer_control.DEFAULT_TIPTILT_GRACE_SEC)
             if targetname is not None:
-                t.track(targetname, duration=duration, tiptilt=tiptilt)
+                t.track(targetname, duration=duration, tiptilt=tiptilt,
+                        tiptilt_grace_sec=tiptilt_grace_sec)
             elif ra is not None:
-                t.track(ra, dec=dec, duration=duration, tiptilt=tiptilt)
+                t.track(ra, dec=dec, duration=duration, tiptilt=tiptilt,
+                        tiptilt_grace_sec=tiptilt_grace_sec)
             else:
                 logging.info(f'Beam {num}: Not tracking for azel input')
         else:
