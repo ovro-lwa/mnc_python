@@ -172,18 +172,39 @@ class Controller():
         for adr in aconf['adrs']:
             ma.load_cfg(adr, preset)
 
-    def start_fengine(self, snap2names=None, initialize=False, program=False, loadprogram=False, updatesettings=True, fpg_file='default'):
-        """ Start the fengines on all snap2s.
+    def start_fengine(self, snap2names=None, initialize=True, program=False, fpg_file=None, force=False,
+                      updatesettings=True, loadprogram=None, settings_file=None, time_of_day=None):
+        """ Start the fengines on all snap2s with lwa_f cold_start_from_config.
+        Terms follow lwa_f (Snap2Fengine.cold_start and Snap2Fengine.program):
+
+        initialize (default) resets all firmware blocks to a known state and relocks
+        timing to the sync/PPS distribution. No ADC link training. Sufficient for routine use.
+        program reboots the FPGA from the image already in flash, trains the ADC->FPGA links,
+        then initializes. Use when boards are unresponsive or initialize is not enough.
+        fpg_file, if given ('default' for the standard image, or a path to a .fpg file), is
+        uploaded with Snap2Fengine.program(fpgfile=..., force=force) before programming.
+        The upload is skipped if the flash already holds a bitstream with the same md5sum.
+        force rewrites flash even if the bitstream already matches. Only applies with fpg_file.
+        updatesettings will load the default settings file afterwards.
+        settings_file is loaded instead of the automatic selection; time_of_day
+        ('day' or 'night') forces the automatic selection, otherwise the
+        settings appropriate for the current time of day are chosen
+        automatically (day/night by computed sun altitude).
+        loadprogram is deprecated; use fpg_file instead.
+
         snap2names argument allows a list of board names (e.g., ['snap02']), but defaults configuration file.
-        Optionally can initialize and program, which will also run cold_start method regardless of current state.
         The config_file used should be available to the pipeline@lwacalimxx user (e.g., /home/pipeline/proj/lwa-shell/mnc_python/config/lwa...*yaml).
-        program first loads an .fpg file with the existing lwa_f Snap2Fengine.program(fpgfile=...)
-        method (via etcd), then cold-starts so ADC training and sync still run.
-        loadprogram is the same upload step, using fpg_file.
-        fpg_file may be 'default' (the standard image), None (treated as default
-        when programming), or a path to a .fpg file.
-        updatesettings will load the default settings file after initialization or programming.
         """
+
+        if loadprogram is not None:
+            warnings.warn('loadprogram argument in start_fengine is deprecated. Use fpg_file instead.',
+                          DeprecationWarning, 2)
+            fpg_file = (fpg_file or 'default') if loadprogram else None
+
+        upload = fpg_file is not None
+        if force and not upload:
+            logger.warning('force only applies when uploading an fpg_file. Ignoring.')
+            force = False
 
         fconf = self.conf['fengines']
         if snap2names is None:
@@ -196,8 +217,10 @@ class Controller():
         ec = snap2_feng_etcd_client.Snap2FengineEtcdControl()
         is_programmed = ec.send_command(0, 'fpga', 'is_programmed', n_response_expected=11)
 
-        do_program = program or loadprogram
-        if initialize or do_program:
+        do_program = program or upload
+        if not (initialize or do_program):
+            logger.info('Neither initialize nor program requested. Not starting f-engines.')
+        else:
             if len(is_programmed) != 11:
                 if do_program:
                     logger.warning(
@@ -209,23 +232,22 @@ class Controller():
 
             resp = ec.send_command(0, 'controller', 'stop_poll_stats_loop')
 
-            if do_program:
-                if fpg_file in (None, 'default'):
+            if upload:
+                if fpg_file == 'default':
                     fpg_file = FPG_FILE
-                logger.info(f"Loading fpg file {fpg_file} onto all SNAP2 boards")
-                # Existing lwa_f method: Snap2Fengine.program(fpgfile=..., force=True)
+                logger.info(f"Loading fpg file {fpg_file} onto all SNAP2 boards (force={force})")
                 resp = ec.send_command(
                     0, 'feng', 'program',
                     timeout=90 * 11,
                     n_response_expected=11,
-                    kwargs={'fpgfile': fpg_file, 'force': True},
+                    kwargs={'fpgfile': fpg_file, 'force': force},
                 )
                 if len(resp) < 11:
                     raise RuntimeError('program failed. Check fengine etcd service logs.')
 
             start_kwargs = {
                 'config_file': self.config_file,
-                'program': program or do_program,
+                'program': do_program,
                 'initialize': initialize or do_program,
             }
             snap01_timeout = 120
@@ -253,7 +275,7 @@ class Controller():
                 raise RuntimeError('Not all SNAPs programmed. Check logs.')
 
             if updatesettings:
-                settings.update()
+                settings.update(filename=settings_file, time_of_day=time_of_day)
 
     def status_fengine(self):
         """ Use snap2 etcd client to poll for stats on each fengine.

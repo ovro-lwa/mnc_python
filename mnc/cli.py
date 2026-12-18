@@ -40,11 +40,15 @@ def arx_on(antpol):
 
 @cli.command()
 @click.option('--filename', default=None)
-def load_settings(filename):
+@click.option('--time-of-day', 'time_of_day', default=None, type=click.Choice(['day', 'night']),
+              help='Force day or night settings selection (default: auto by the sun). Cannot be combined with --filename.')
+def load_settings(filename, time_of_day):
     """ Load ARX and F-engine settings
     """
 
-    settings.update(filename)
+    if filename is not None and time_of_day is not None:
+        raise click.UsageError('--time-of-day cannot be combined with --filename.')
+    settings.update(filename, time_of_day=time_of_day)
 
 
 @cli.command()
@@ -62,39 +66,60 @@ def start_xengine(full, force, xhosts):
     con.configure_xengine(full=full, force=force)
 
 
-def _loadprogram_from_new_fpg(new_fpg):
-    """Return (loadprogram, fpg_file) for Controller.start_fengine.
+def _resolve_fpg_file(fpg):
+    """Return fpg_file for Controller.start_fengine.
 
-    ``new_fpg`` may be None (do not load a bitstream), ``'default'`` (load the
+    ``fpg`` may be None (do not upload a bitstream), ``'default'`` (the
     standard image), or a filesystem path to a ``.fpg`` file.
     """
 
-    if new_fpg is None:
-        return False, 'default'
-    if new_fpg == 'default':
-        return True, 'default'
-    if not os.path.exists(new_fpg):
-        raise click.BadParameter(f'fpg file not found: {new_fpg}', param_hint='--new-fpg')
-    return True, os.path.abspath(new_fpg)
+    if fpg is None or fpg == 'default':
+        return fpg
+    if not os.path.exists(fpg):
+        raise click.BadParameter(f'fpg file not found: {fpg}', param_hint='--fpg')
+    return os.path.abspath(fpg)
 
 
 @cli.command()
-@click.option('--program', is_flag=True, default=False, show_default=True)
-@click.option('--initialize', is_flag=True, default=False, show_default=True)
-@click.option('--new-fpg', '--new_fpg', 'new_fpg', default=None, type=str,
-              help="Path to a .fpg file, or 'default' to load the standard firmware image.")
-def start_fengine(program, initialize, new_fpg):
+@click.option('--initialize/--no-initialize', default=True, show_default=True,
+              help='Reset firmware blocks and relock timing. Sufficient for routine use.')
+@click.option('--program', is_flag=True, default=False, show_default=True,
+              help='Reboot FPGAs from the image in flash and train ADC links, then initialize.')
+@click.option('--fpg', '--new-fpg', '--new_fpg', 'fpg', default=None, type=str,
+              help="Upload a .fpg file (path, or 'default' for the standard image) before programming. "
+                   "Skipped if flash already holds the same bitstream.")
+@click.option('--force', is_flag=True, default=False, show_default=True,
+              help='With --fpg, rewrite flash even if it already holds the same bitstream.')
+@click.option('--settings', 'settings_file', default=None, type=str,
+              help='Path to a settings file to load instead of the automatic selection.')
+@click.option('--time-of-day', 'time_of_day', default=None, type=click.Choice(['day', 'night']),
+              help='Force day or night settings selection (default: auto by the sun). Cannot be combined with --settings.')
+def start_fengine(initialize, program, fpg, force, settings_file, time_of_day):
     """ Start f-engine with basic mnc-python interface.
 
-    --program loads the standard .fpg image with the existing lwa_f
-    Snap2Fengine.program(fpgfile=...) method, then trains and syncs.
-    Use --new-fpg to choose a different image. --initialize resets firmware
-    without uploading a bitstream.
+    With no options, initializes the f-engines (lwa_f cold_start initialize=True).
+    --program reboots from flash and trains ADC links. --fpg uploads a new
+    bitstream first. --force is rarely needed.
+    Settings are loaded after initialization/programming; --settings forces an
+    explicit file, --time-of-day forces day/night selection (not combinable with
+    --settings), and by default the settings appropriate for the current time of
+    day are chosen automatically.
     """
 
+    fpg_file = _resolve_fpg_file(fpg)
+    if force and fpg_file is None:
+        raise click.UsageError('--force requires --fpg.')
+
+    if settings_file is not None:
+        if not os.path.exists(settings_file):
+            raise click.BadParameter(f'settings file not found: {settings_file}', param_hint='--settings')
+        settings_file = os.path.abspath(settings_file)
+        if time_of_day is not None:
+            raise click.UsageError('--time-of-day cannot be combined with --settings.')
+
     con = control.Controller()
-    loadprogram, fpg_file = _loadprogram_from_new_fpg(new_fpg)
-    con.start_fengine(program=program, initialize=initialize, loadprogram=loadprogram, fpg_file=fpg_file)
+    con.start_fengine(initialize=initialize, program=program, fpg_file=fpg_file, force=force,
+                      settings_file=settings_file, time_of_day=time_of_day)
 
 
 @cli.command()
