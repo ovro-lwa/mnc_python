@@ -12,10 +12,18 @@ from mnc import myarx as a
 from mnc import common
 from lwa_antpos import mapping
 from observing import obsstate
+from observing.daynight import SUN_ALT_THRESHOLD_DEG
 
 DATAPATH = '/home/pipeline/opsdata'
 DAYONLY = True
 SETTINGS_LOG_NAME = 'arxAndF-settings.log'
+
+# Fixed default settings files (basenames in DATAPATH) per time of day. Also used by
+# the "settings" service (~pipeline/opsdata/switchsetting_fixed_utc.py).
+DEFAULT_SETTINGS = {
+    'day': '20251120a-settingsAll-day-FW7p5.mat',
+    'night': '20251120a-settingsAll-night-FW7p5.mat',
+}
 
 
 @contextmanager
@@ -54,6 +62,15 @@ def _latest_file_for_kind(kind):
     """Return the latest settings file whose basename contains `kind` ('day'/'night'), or None."""
     matches = [fn for fn, _ in LIST_SETTINGS if kind in os.path.basename(fn)]
     return matches[-1] if matches else None
+
+
+def default_file_for_kind(kind):
+    """Return the full path of the fixed default settings file for 'day'/'night', or None if missing."""
+    path = os.path.join(DATAPATH, DEFAULT_SETTINGS[kind])
+    if os.path.exists(path):
+        return path
+    logger.warning('Default %s settings file not found: %s', kind, path)
+    return None
 
 
 def latest_day_settings():
@@ -120,9 +137,11 @@ def _last_loaded_settings_file():
 def default_settings_filename(time_of_day=None, now=None):
     """Pick the settings file appropriate for `now` (default: now).
 
+    The day/night file is the fixed default in DEFAULT_SETTINGS.
+
     Precedence:
       1. `time_of_day` ('day' or 'night') — forced selection;
-      2. computed sun altitude at `now` (day if above horizon, else night);
+      2. computed sun altitude at `now` (day if above SUN_ALT_THRESHOLD_DEG, else night);
       3. last-loaded setting recorded in obsstate (auto mode only);
       4. None (caller reports a clear error).
 
@@ -133,8 +152,8 @@ def default_settings_filename(time_of_day=None, now=None):
             raise ValueError(
                 "time_of_day must be 'day', 'night', or None (got %r)" % (time_of_day,)
             )
-        candidate = _latest_file_for_kind(time_of_day)
-        if candidate is not None and os.path.exists(candidate):
+        candidate = default_file_for_kind(time_of_day)
+        if candidate is not None:
             logger.info('Selected %s settings (forced): %s', time_of_day, candidate)
             return candidate
         logger.warning('No %s settings file found (forced); not falling back to another time of day', time_of_day)
@@ -145,9 +164,9 @@ def default_settings_filename(time_of_day=None, now=None):
         logger.info('Sun altitude unavailable; using last-loaded setting')
         return _last_loaded_settings_file()
 
-    kind = 'day' if alt > 0 else 'night'
-    candidate = _latest_file_for_kind(kind)
-    if candidate is not None and os.path.exists(candidate):
+    kind = 'day' if alt > SUN_ALT_THRESHOLD_DEG else 'night'
+    candidate = default_file_for_kind(kind)
+    if candidate is not None:
         logger.info('Selected %s settings (sun alt %.1f deg): %s', kind, alt, candidate)
         return candidate
 

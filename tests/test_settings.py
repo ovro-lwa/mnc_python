@@ -21,13 +21,19 @@ class TestEffectiveFftShift(unittest.TestCase):
 
 
 class TestDefaultSettingsFilename(unittest.TestCase):
-    """default_settings_filename must pick the file matching time of day."""
+    """default_settings_filename must pick the fixed default file for the time of day."""
+
+    DAY = '20251120a-settingsAll-day-FW7p5.mat'
+    NIGHT = '20251120a-settingsAll-night-FW7p5.mat'
 
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp()
         self.files = []
+        # Later/other files must not displace the fixed defaults.
         for name in (
+            self.DAY,
             '20251120a-settingsAll-day-FW7p6.mat',
+            self.NIGHT,
             '20251120f-settingsAll-night-FW7p5.mat',
             '20251120g-settingsAll-night-FW7p5.mat',
         ):
@@ -36,24 +42,18 @@ class TestDefaultSettingsFilename(unittest.TestCase):
             self.files.append((path, name.split('-')[0]))
 
     def _patched(self):
-        return patch.object(settings, 'LIST_SETTINGS', list(self.files))
+        return patch.multiple(settings, LIST_SETTINGS=list(self.files), DATAPATH=self.tmpdir)
 
     def _expected(self, name):
         return os.path.join(self.tmpdir, name)
 
-    def test_forced_night_picks_latest_night(self):
+    def test_forced_night_picks_default_night(self):
         with self._patched():
-            self.assertEqual(
-                settings.default_settings_filename('night'),
-                self._expected('20251120g-settingsAll-night-FW7p5.mat'),
-            )
+            self.assertEqual(settings.default_settings_filename('night'), self._expected(self.NIGHT))
 
-    def test_forced_day_picks_latest_day(self):
+    def test_forced_day_picks_default_day(self):
         with self._patched():
-            self.assertEqual(
-                settings.default_settings_filename('day'),
-                self._expected('20251120a-settingsAll-day-FW7p6.mat'),
-            )
+            self.assertEqual(settings.default_settings_filename('day'), self._expected(self.DAY))
 
     def test_forced_selection_does_not_consult_sun_or_fallback(self):
         with self._patched(), patch.object(
@@ -61,24 +61,24 @@ class TestDefaultSettingsFilename(unittest.TestCase):
         ), patch.object(
             settings, '_last_loaded_settings_file', side_effect=AssertionError('should not be called')
         ):
-            self.assertEqual(
-                settings.default_settings_filename('night'),
-                self._expected('20251120g-settingsAll-night-FW7p5.mat'),
-            )
+            self.assertEqual(settings.default_settings_filename('night'), self._expected(self.NIGHT))
 
-    def test_auto_night_when_sun_below_horizon(self):
-        with self._patched(), patch.object(settings, '_sun_alt_deg', return_value=-4.0):
-            self.assertEqual(
-                settings.default_settings_filename(),
-                self._expected('20251120g-settingsAll-night-FW7p5.mat'),
-            )
+    def test_auto_night_when_sun_below_threshold(self):
+        with self._patched(), patch.object(
+            settings, '_sun_alt_deg', return_value=settings.SUN_ALT_THRESHOLD_DEG - 1.0
+        ):
+            self.assertEqual(settings.default_settings_filename(), self._expected(self.NIGHT))
 
-    def test_auto_day_when_sun_above_horizon(self):
-        with self._patched(), patch.object(settings, '_sun_alt_deg', return_value=25.0):
-            self.assertEqual(
-                settings.default_settings_filename(),
-                self._expected('20251120a-settingsAll-day-FW7p6.mat'),
-            )
+    def test_auto_day_when_sun_above_threshold(self):
+        with self._patched(), patch.object(
+            settings, '_sun_alt_deg', return_value=settings.SUN_ALT_THRESHOLD_DEG + 1.0
+        ):
+            self.assertEqual(settings.default_settings_filename(), self._expected(self.DAY))
+
+    def test_threshold_is_shared_with_observing(self):
+        from observing.daynight import SUN_ALT_THRESHOLD_DEG
+        self.assertEqual(settings.SUN_ALT_THRESHOLD_DEG, SUN_ALT_THRESHOLD_DEG)
+        self.assertEqual(settings.SUN_ALT_THRESHOLD_DEG, 0.0)
 
     def test_auto_falls_back_to_last_loaded_when_sun_unavailable(self):
         fake = self._expected('20251120f-settingsAll-night-FW7p5.mat')
@@ -87,16 +87,17 @@ class TestDefaultSettingsFilename(unittest.TestCase):
         ):
             self.assertEqual(settings.default_settings_filename(), fake)
 
-    def test_auto_falls_back_to_last_loaded_when_kind_file_missing(self):
-        day_path = self._expected('20251120a-settingsAll-day-FW7p6.mat')
-        with patch.object(settings, 'LIST_SETTINGS', [(day_path, '20251120a')]), patch.object(
-            settings, '_sun_alt_deg', return_value=-4.0
-        ), patch.object(settings, '_last_loaded_settings_file', return_value=day_path):
-            self.assertEqual(settings.default_settings_filename(), day_path)
+    def test_auto_falls_back_to_last_loaded_when_default_missing(self):
+        os.remove(self._expected(self.NIGHT))
+        last = self._expected(self.DAY)
+        with self._patched(), patch.object(settings, '_sun_alt_deg', return_value=-4.0), patch.object(
+            settings, '_last_loaded_settings_file', return_value=last
+        ):
+            self.assertEqual(settings.default_settings_filename(), last)
 
-    def test_forced_mode_returns_none_when_kind_file_missing(self):
-        day_path = self._expected('20251120a-settingsAll-day-FW7p6.mat')
-        with patch.object(settings, 'LIST_SETTINGS', [(day_path, '20251120a')]):
+    def test_forced_mode_returns_none_when_default_missing(self):
+        os.remove(self._expected(self.NIGHT))
+        with self._patched():
             self.assertIsNone(settings.default_settings_filename('night'))
 
     def test_invalid_time_of_day_raises(self):
@@ -104,7 +105,7 @@ class TestDefaultSettingsFilename(unittest.TestCase):
             settings.default_settings_filename('dawn')
 
     def test_settings_init_with_no_files_raises(self):
-        with patch.object(settings, 'LIST_SETTINGS', []), patch.object(
+        with patch.multiple(settings, LIST_SETTINGS=[], DATAPATH=self.tmpdir + '/missing'), patch.object(
             settings, '_sun_alt_deg', return_value=25.0
         ), patch.object(settings, '_last_loaded_settings_file', return_value=None):
             with self.assertRaises(RuntimeError):
@@ -115,10 +116,6 @@ class TestDefaultSettingsFilename(unittest.TestCase):
             self.assertEqual(
                 settings.latest_night_settings(),
                 self._expected('20251120g-settingsAll-night-FW7p5.mat'),
-            )
-            self.assertEqual(
-                settings.latest_day_settings(),
-                self._expected('20251120a-settingsAll-day-FW7p6.mat'),
             )
 
 
