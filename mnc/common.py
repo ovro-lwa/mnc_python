@@ -349,7 +349,7 @@ else:
         """
 
         # Override
-        def __init__(self, etcdhost="etcdv3service.sas.pvt", logger=None, noetcd=False, retries=0):
+        def __init__(self, etcdhost=ETCD_HOST, logger=None, noetcd=False, retries=0):
             super().__init__(etcdhost=etcdhost, logger=logger, noetcd=noetcd)
             self.retries = None if noetcd else retries
 

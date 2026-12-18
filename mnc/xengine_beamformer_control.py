@@ -25,7 +25,7 @@ speedOfLight = speedOfLight.to('m/ns').value
 from lwa_antpos.station import ovro
 
 from mnc.common import NPIPELINE, chan_to_freq, ETCD_HOST, get_logger
-from mnc.tiptilt import apply_fk5_offsets, get_tiptilt, get_tiptilt_path
+from mnc.tiptilt import apply_fk5_offsets, get_tiptilt_sample, get_tiptilt_status
 
 logger = get_logger(__name__)
 
@@ -72,6 +72,16 @@ def _pointing_to_deg(az, alt, degrees=True):
     return float(numpy.degrees(az)), float(numpy.degrees(alt))
 
 
+def _fk5_radec_deg(coord):
+    """Return ``(ra_deg, dec_deg)`` of ``coord`` in FK5, or ``None`` on failure."""
+
+    try:
+        sc = coord.transform_to("fk5")
+        return float(sc.ra.deg), float(sc.dec.deg)
+    except Exception:
+        return None
+
+
 def _normalize_nominal(nominal, degrees=True):
     """Return ``(az_deg, el_deg)`` from a ``nominal`` ``(az, el)`` pair."""
 
@@ -80,25 +90,54 @@ def _normalize_nominal(nominal, degrees=True):
     return _pointing_to_deg(nominal[0], nominal[1], degrees=degrees)
 
 
+def _direction_json(direction):
+    """Return az/el (and RA/Dec when present) from a direction mapping."""
+
+    out = {
+        "az_deg": float(direction["az_deg"]),
+        "el_deg": float(direction["el_deg"]),
+    }
+    if direction.get("ra_deg") is not None and direction.get("dec_deg") is not None:
+        out["ra_deg"] = float(direction["ra_deg"])
+        out["dec_deg"] = float(direction["dec_deg"])
+    return out
+
+
 def publish_commanded_pointing(beam, nominal_az_deg, nominal_el_deg,
                                commanded_by_frequency_mhz=None,
-                               client=None, timestamp=None):
+                               client=None, timestamp=None,
+                               epoch_unix=None, nominal_radec=None,
+                               tiptilt=None):
     """Publish nominal and commanded pointing for ``beam`` to etcd.
 
     Writes MCS-style JSON to ``/mon/beamformer/{beam}/pointing``::
 
         {"timestamp": <unix>, "unit": "deg",
          "value": {
-             "nominal": {"az_deg": ..., "el_deg": ...},
+             "epoch_unix": <unix>,
+             "nominal": {"az_deg": ..., "el_deg": ...,
+                         "ra_deg": ..., "dec_deg": ...},
              "commanded_by_frequency_mhz": {
-                 "<mhz>": {"az_deg": ..., "el_deg": ...}, ...
-             }
+                 "<mhz>": {"az_deg": ..., "el_deg": ...,
+                           "ra_deg": ..., "dec_deg": ...}, ...
+             },
+             "tiptilt": {"status": ..., "by_frequency_mhz": {...}}
          }}
 
     ``nominal_*`` is the frequency-independent topocentric direction (degrees),
     before tip-tilt. When ``commanded_by_frequency_mhz`` is provided it maps
     subband MHz names to the directions actually sent as delays (after
-    tip-tilt). Omit it when commanded equals nominal (no tip-tilt).
+    tip-tilt); each entry may also carry ``ra_deg``/``dec_deg``. Omit it when
+    commanded equals nominal (no tip-tilt).
+
+    Optional keys, written only when given:
+
+    - ``epoch_unix``: the time the az/el were computed for. ``timestamp`` is
+      the publish time, which can differ by the tracker's update offset.
+    - ``nominal_radec``: ``(ra_deg, dec_deg)`` of the target (FK5), added to
+      ``nominal``.
+    - ``tiptilt``: a JSON-ready dict describing the tip-tilt state, e.g.
+      ``{"status": "applied", "by_frequency_mhz": {"55": {...}}}``.
 
     ``client`` is an etcd-like object with ``put`` and ``close``; the default
     connects to ``ETCD_HOST`` / ``ETCD_PORT`` and is closed before return.
@@ -108,21 +147,24 @@ def publish_commanded_pointing(beam, nominal_az_deg, nominal_el_deg,
 
     if timestamp is None:
         timestamp = time.time()
-    value = {
-        "nominal": {
-            "az_deg": float(nominal_az_deg),
-            "el_deg": float(nominal_el_deg),
-        },
+    nominal = {
+        "az_deg": float(nominal_az_deg),
+        "el_deg": float(nominal_el_deg),
     }
+    if nominal_radec is not None:
+        nominal["ra_deg"] = float(nominal_radec[0])
+        nominal["dec_deg"] = float(nominal_radec[1])
+    value = {"nominal": nominal}
+    if epoch_unix is not None:
+        value["epoch_unix"] = float(epoch_unix)
     if commanded_by_frequency_mhz:
         value["commanded_by_frequency_mhz"] = {
-            str(int(freq)): {
-                "az_deg": float(direction["az_deg"]),
-                "el_deg": float(direction["el_deg"]),
-            }
+            str(int(freq)): _direction_json(direction)
             for freq, direction in sorted(
                 commanded_by_frequency_mhz.items(), key=lambda item: int(item[0]))
         }
+    if tiptilt is not None:
+        value["tiptilt"] = tiptilt
     payload = json.dumps({"timestamp": timestamp, "value": value, "unit": "deg"})
     key = POINTING_ETCD_KEY_TEMPLATE % int(beam)
 
@@ -516,9 +558,30 @@ class BeamPointingControl(object):
         for pipeline, freq in zip(self.pipelines, self.freqs):
             groups.setdefault(subband_mhz(freq), []).append(pipeline)
         return groups
+
+    def _unmatched_pipeline_descriptions(self):
+        """Describe pipelines that :func:`subband_mhz` cannot name.
+
+        Returns a list like ``["lxdlwagpu03:0 41.20-43.50 MHz", ...]``.
+        """
+
+        out = []
+        for pipeline, freq in zip(self.pipelines, self.freqs):
+            if subband_mhz(freq) is not None:
+                continue
+            host = getattr(pipeline, "host", "?")
+            pid = getattr(pipeline, "pipeline_id", "?")
+            try:
+                lo = float(numpy.min(freq)) / 1e6
+                hi = float(numpy.max(freq)) / 1e6
+                out.append("%s:%s %.2f-%.2f MHz" % (host, pid, lo, hi))
+            except (TypeError, ValueError):
+                out.append("%s:%s" % (host, pid))
+        return out
         
     def set_beam_pointing(self, az, alt, degrees=True, load_time=None,
-                          nominal=None, etcd_client=None):
+                          nominal=None, etcd_client=None, epoch_unix=None,
+                          nominal_radec=None, tiptilt=None):
         """
         Given a topocentric pointing in azimuth and altitude (elevation), point
         the beam in that direction.  The `degrees` keyword determines if the
@@ -526,8 +589,8 @@ class BeamPointingControl(object):
         After commanding delays, publishes to ``/mon/beamformer/{beam}/pointing``.
         ``nominal`` is an optional ``(az, el)`` for the frequency-independent
         direction before tip-tilt; when omitted it defaults to the commanded
-        ``(az, alt)``.  ``etcd_client`` is forwarded to
-        :func:`publish_commanded_pointing`.
+        ``(az, alt)``.  ``etcd_client``, ``epoch_unix``, ``nominal_radec``, and
+        ``tiptilt`` are forwarded to :func:`publish_commanded_pointing`.
         """
         
         # Issue a warning if it doesn't look like we've been calibrated
@@ -543,10 +606,13 @@ class BeamPointingControl(object):
         for pol in range(NPOL):
             self.set_beam_delays(delays, pol, load_time=load_time)
         publish_commanded_pointing(
-            self.beam, nom_az_deg, nom_el_deg, client=etcd_client)
+            self.beam, nom_az_deg, nom_el_deg, client=etcd_client,
+            epoch_unix=epoch_unix, nominal_radec=nominal_radec, tiptilt=tiptilt)
 
     def set_beam_pointings(self, pointings, degrees=True, load_time=None,
-                           nominal=None, etcd_client=None):
+                           nominal=None, etcd_client=None, epoch_unix=None,
+                           nominal_radec=None, radec_by_frequency_mhz=None,
+                           tiptilt=None):
         """Point each subband at its own azimuth and altitude.
 
         ``pointings`` maps a subband name in MHz, one of
@@ -560,7 +626,11 @@ class BeamPointingControl(object):
         ``nominal`` is the frequency-independent ``(az, el)`` before tip-tilt
         and is required to publish a complete monitor point.  Applied commanded
         directions are published under
-        ``value["commanded_by_frequency_mhz"]``.
+        ``value["commanded_by_frequency_mhz"]``.  ``radec_by_frequency_mhz``
+        optionally maps the same subband names to the corrected
+        ``(ra_deg, dec_deg)``, published alongside each commanded az/el.
+        ``epoch_unix``, ``nominal_radec``, and ``tiptilt`` are forwarded to
+        :func:`publish_commanded_pointing`.
         """
 
         if not self.cal_set:
@@ -581,6 +651,10 @@ class BeamPointingControl(object):
             # Capture degrees before _pointing_delays, which may mutate array inputs.
             az_deg, el_deg = _pointing_to_deg(direction[0], direction[1], degrees=degrees)
             deg_for[frequency_mhz] = {"az_deg": az_deg, "el_deg": el_deg}
+            radec = (radec_by_frequency_mhz or {}).get(frequency_mhz)
+            if radec is not None:
+                deg_for[frequency_mhz]["ra_deg"] = float(radec[0])
+                deg_for[frequency_mhz]["dec_deg"] = float(radec[1])
             delays_for[frequency_mhz] = self._pointing_delays(direction[0], direction[1], degrees=degrees)
 
         groups = self._pipelines_by_subband()
@@ -588,7 +662,9 @@ class BeamPointingControl(object):
         for frequency_mhz, delays in delays_for.items():
             pipelines = groups.get(frequency_mhz)
             if not pipelines:
-                logger.warning("no pipelines for tip-tilt subband %d MHz" % frequency_mhz)
+                logger.warning(
+                    "Beam %s: no pipelines for tip-tilt subband %d MHz"
+                    % (self.beam, frequency_mhz))
                 continue
             for pol in range(NPOL):
                 self.set_beam_delays(delays, pol, load_time=load_time, pipelines=pipelines)
@@ -601,6 +677,9 @@ class BeamPointingControl(object):
                 nom_el_deg,
                 commanded_by_frequency_mhz=commanded,
                 client=etcd_client,
+                epoch_unix=epoch_unix,
+                nominal_radec=nominal_radec,
+                tiptilt=tiptilt,
             )
             
     def set_beam_target(self, target_or_ra, dec=None, load_time=None, verbose=True):
@@ -616,6 +695,8 @@ class BeamPointingControl(object):
             dec = str(dec)
             
         # Figure out what to do with the name
+        nominal_radec = None
+        epoch_unix = load_time
         if target_or_ra.lower() in ('z', 'zen', 'zenith'):
             ## Zenith is easy
             az, alt = 0.0, 90.0
@@ -649,10 +730,119 @@ class BeamPointingControl(object):
             aa = sc.transform_to(AltAz(obstime=compute_time, location=obs))
             az = aa.az.deg
             alt = aa.alt.deg
-            logger.info(f"Currently at azimuth {aa.az}, altitude {aa.alt}")
+            epoch_unix = compute_time.utc.unix
+            nominal_radec = _fk5_radec_deg(sc)
+            logger.info(f"Beam {self.beam}: currently at azimuth {aa.az}, altitude {aa.alt}")
                 
         # Point the beam
-        self.set_beam_pointing(az, alt, degrees=True, load_time=load_time)
+        self.set_beam_pointing(az, alt, degrees=True, load_time=load_time,
+                               epoch_unix=epoch_unix, nominal_radec=nominal_radec)
+
+
+#: Seconds between computing a pointing update and when its delays load.
+LOAD_LEAD_SEC = 2.0
+
+#: Default seconds a subband keeps its last good tip-tilt correction after
+#: its map stops being usable.
+DEFAULT_TIPTILT_GRACE_SEC = 600.0
+
+TIPTILT_APPLIED = "applied"
+TIPTILT_HELD = "held"
+TIPTILT_UNCORRECTED = "uncorrected"
+TIPTILT_DISABLED = "disabled"
+_STATE_RANK = {TIPTILT_APPLIED: 0, TIPTILT_HELD: 1, TIPTILT_UNCORRECTED: 2}
+
+
+class _BeamLog(object):
+    """Prefix every message with the beam and target.
+
+    The module ``logger`` is looked up on every call so it can be replaced
+    (e.g. in tests) after a track has started.
+    """
+
+    def __init__(self, prefix):
+        self.prefix = prefix
+
+    def debug(self, msg):
+        logger.debug(self.prefix + msg)
+
+    def info(self, msg):
+        logger.info(self.prefix + msg)
+
+    def warning(self, msg):
+        logger.warning(self.prefix + msg)
+
+
+def _fmt_freqs(freqs):
+    return ",".join("%d" % f for f in sorted(freqs))
+
+
+def _fmt_sec(seconds):
+    return "?" if seconds is None else "%.0f s" % seconds
+
+
+def _log_tiptilt_transitions(blog, state, results, grace):
+    """Log each change between applied, held, and uncorrected once."""
+
+    changes = {}
+    for frequency_mhz, result in results.items():
+        old = state.get(frequency_mhz)
+        new = result["state"]
+        state[frequency_mhz] = new
+        if old is None or old == new:
+            continue
+        reason = None if new == TIPTILT_APPLIED else result["reason"]
+        changes.setdefault((old, new, reason), []).append(frequency_mhz)
+
+    for (old, new, reason), freqs in sorted(changes.items(), key=lambda item: min(item[1])):
+        freq_text = _fmt_freqs(freqs)
+        if new == TIPTILT_HELD:
+            blog.warning(
+                "tip-tilt %s -> HELD for %s MHz (%s; holding last good correction for up to %.0f s)"
+                % (old.upper(), freq_text, reason, grace))
+        elif new == TIPTILT_UNCORRECTED and old == TIPTILT_HELD:
+            blog.warning(
+                "tip-tilt HELD -> UNCORRECTED for %s MHz (%s; %.0f s grace exceeded, pointing uncorrected)"
+                % (freq_text, reason, grace))
+        elif new == TIPTILT_UNCORRECTED:
+            blog.warning(
+                "tip-tilt %s -> UNCORRECTED for %s MHz (%s; pointing uncorrected)"
+                % (old.upper(), freq_text, reason))
+        else:
+            first = results[min(freqs)]
+            blog.info(
+                "tip-tilt %s -> APPLIED for %s MHz (map %s, map age %s)"
+                % (old.upper(), freq_text, first["path"], _fmt_sec(first["map_age"])))
+
+
+def _log_tiptilt_update(blog, results):
+    """Log one pointing update: one line, grouping subbands that share a correction."""
+
+    if not results:
+        return
+
+    def detail(result):
+        text = result["state"]
+        if result["map_age"] is not None:
+            text += ", map age %s" % _fmt_sec(result["map_age"])
+        return text
+
+    distinct = set((r["path"], r["state"]) for r in results.values())
+    if len(distinct) <= 1:
+        # One map and one state: one direction + one correction.
+        ordered = [results[f] for f in sorted(results)]
+        chosen = next((r for r in ordered if r["path"] is not None), ordered[0])
+        blog.info(
+            "tip-tilt update: azimuth %s, altitude %s, dra %.3f arcsec, ddec %.3f arcsec (%s)"
+            % (chosen["az"], chosen["alt"], chosen["dra"], chosen["ddec"], detail(chosen)))
+        return
+    bits = []
+    for frequency_mhz in sorted(results):
+        r = results[frequency_mhz]
+        bits.append(
+            "%d MHz az %s el %s dra %.3f ddec %.3f (%s)"
+            % (frequency_mhz, r["az"], r["alt"], r["dra"], r["ddec"], detail(r)))
+    blog.info("tip-tilt update: %s" % "; ".join(bits))
 
 
 class BeamTracker(object):
@@ -672,7 +862,8 @@ class BeamTracker(object):
         a = [(attr,getattr(self, attr, None)) for attr in ('control_instance', 'update_interval')]
         return tw_fill(_build_repr(n,a), subsequent_indent='    ')
         
-    def track(self, target_or_ra, dec=None, duration=0, start_time=None, verbose=True, tiptilt=False):
+    def track(self, target_or_ra, dec=None, duration=0, start_time=None, verbose=True,
+              tiptilt=False, tiptilt_grace_sec=DEFAULT_TIPTILT_GRACE_SEC):
         """
         Given a target name and a tracking duration in seconds, start tracking
         the source.  If the 'dec' keyword is not None, the target is intepreted
@@ -682,11 +873,19 @@ class BeamTracker(object):
         instance controls is pointed from its own published map.  A subband
         with no usable map is still pointed, at the uncorrected direction.
 
-        Logging: when tip-tilt is not applied, the reason is logged once at
-        session start.  When it is applied, the published map paths for this
-        track's subbands are logged once.  Each pointing update logs the
-        commanded direction and correction on one line; a single map yields a
-        single correction (frequencies are not enumerated).
+        ``tiptilt_grace_sec`` is how long a subband keeps its last good
+        correction after its map stops being usable (expired, missing,
+        unreadable, or target outside the map).  After that the subband is
+        pointed uncorrected until a usable map appears.  Pass 0 to drop to the
+        uncorrected direction immediately.
+
+        Logging: every line starts with ``Beam N (target):``.  The tip-tilt
+        state (ENABLED, DISABLED, or requested but NOT APPLIED, with maps,
+        map age, and remaining validity) is logged once when the track starts,
+        with a warning when a map will expire before the track ends.  Each
+        pointing update logs the commanded direction and correction.  Changes
+        between applied, held, and uncorrected are logged once each.  A
+        summary is logged when the track ends.
         
         .. note:: The tracking can be canceled at any time with a control-C.
         """
@@ -695,6 +894,8 @@ class BeamTracker(object):
         target_or_ra = str(target_or_ra)
         if dec is not None:
             dec = str(dec)
+        label = target_or_ra if dec is None else "%s %s" % (target_or_ra, dec)
+        blog = _BeamLog("Beam %s (%s): " % (getattr(self.control_instance, 'beam', '?'), label))
             
         # Load in where we are
         obs = EarthLocation.from_geocentric(*self.control_instance.station.ecef, unit=u.m)
@@ -715,6 +916,7 @@ class BeamTracker(object):
             else:
                 sc = SkyCoord.from_name(target_or_ra)
                 logger.debug(f"Resolved '{target_or_ra}' to RA {sc.ra}, Dec. {sc.dec}")
+        nominal_radec = _fk5_radec_deg(sc)
                     
         # Figure out the duration of the tracking
         if duration <= 0:
@@ -729,37 +931,15 @@ class BeamTracker(object):
             start_time = time.time()
         t_stop = start_time + duration
 
-        # Session-start tip-tilt logging (once per track).
-        map_by_freq = {}
+        grace = DEFAULT_TIPTILT_GRACE_SEC if tiptilt_grace_sec is None else max(0.0, float(tiptilt_grace_sec))
+        state = {}       # frequency_mhz -> applied / held / uncorrected
+        last_good = {}   # frequency_mhz -> last valid correction
+        bad_since = {}   # frequency_mhz -> time its map first became unusable
+        history = []     # (t_mark, worst tip-tilt state of that update)
         if not tiptilt:
-            logger.info("tip-tilt not applied: tiptilt disabled for this track")
+            blog.info("tip-tilt DISABLED (not requested)")
         else:
-            groups0 = self.control_instance._pipelines_by_subband()
-            frequencies = sorted(freq for freq in groups0 if freq is not None)
-            for frequency_mhz in frequencies:
-                path = get_tiptilt_path(frequency_mhz)
-                if path is not None:
-                    map_by_freq[frequency_mhz] = path
-            if not frequencies:
-                logger.info("tip-tilt not applied: no named subbands on this beam")
-            elif not map_by_freq:
-                logger.info(
-                    "tip-tilt not applied: no published map for subbands %s MHz"
-                    % (frequencies,))
-            else:
-                by_path = {}
-                for frequency_mhz, path in map_by_freq.items():
-                    by_path.setdefault(path, []).append(frequency_mhz)
-                parts = []
-                for path in sorted(by_path):
-                    freqs = ",".join("%d" % f for f in by_path[path])
-                    parts.append("%s (%s MHz)" % (path, freqs))
-                missing = [f for f in frequencies if f not in map_by_freq]
-                if missing:
-                    parts.append(
-                        "no map for %s MHz"
-                        % (",".join("%d" % f for f in missing),))
-                logger.info("tip-tilt maps for this track: %s" % "; ".join(parts))
+            state = self._log_tiptilt_start(blog, duration, grace)
         
         try:
             # Go!
@@ -772,71 +952,34 @@ class BeamTracker(object):
                 ## Point.  sc itself is left unchanged.  The default path does
                 ## not read a tip-tilt map.  Nominal az/el is always the
                 ## uncorrected target direction at the update epoch.
-                aa_nom = sc.transform_to(AltAz(obstime=Time.now()+puto, location=obs))
+                epoch = Time.now()+puto
+                epoch_unix = float(epoch.utc.unix)
+                aa_nom = sc.transform_to(AltAz(obstime=epoch, location=obs))
                 nominal = (float(aa_nom.az.deg), float(aa_nom.alt.deg))
                 if not tiptilt:
-                    logger.info(
-                        f"At {time.time():.1f}, moving to azimuth {aa_nom.az}, altitude {aa_nom.alt}")
+                    blog.info(
+                        f"moving to azimuth {aa_nom.az}, altitude {aa_nom.alt} (no tip-tilt)")
                     self.control_instance.set_beam_pointing(
-                        nominal[0], nominal[1], degrees=True, load_time=t_mark+2,
-                        nominal=nominal)
+                        nominal[0], nominal[1], degrees=True, load_time=t_mark+LOAD_LEAD_SEC,
+                        nominal=nominal, epoch_unix=epoch_unix, nominal_radec=nominal_radec,
+                        tiptilt={"status": TIPTILT_DISABLED})
+                    history.append((t_mark, TIPTILT_DISABLED))
                 else:
-                    groups = self.control_instance._pipelines_by_subband()
-                    pointings = {}
-                    corrections = []
-                    for frequency_mhz, _pipelines in groups.items():
-                        if frequency_mhz is None:
-                            continue
-                        path = get_tiptilt_path(frequency_mhz)
-                        dra_as, ddec_as = get_tiptilt(sc, frequency_mhz, location=obs)
-                        sc_pt = apply_fk5_offsets(sc, dra_as, ddec_as)
-                        aa = sc_pt.transform_to(AltAz(obstime=Time.now()+puto, location=obs))
-                        pointings[frequency_mhz] = (float(aa.az.deg), float(aa.alt.deg))
-                        corrections.append(
-                            (frequency_mhz, path, dra_as, ddec_as, aa.az, aa.alt))
-                    if corrections:
-                        paths = set(
-                            path for _f, path, _dra, _ddec, _az, _el in corrections
-                            if path is not None)
-                        if len(paths) <= 1:
-                            # One map (or none): one direction + one correction.
-                            _f, _path, dra_as, ddec_as, az, alt = corrections[0]
-                            if len(paths) == 1:
-                                # Prefer a sample from a frequency that has the map.
-                                for item in corrections:
-                                    if item[1] is not None:
-                                        _f, _path, dra_as, ddec_as, az, alt = item
-                                        break
-                            logger.info(
-                                "At %.1f, moving to azimuth %s, altitude %s, "
-                                "dra %.3f arcsec, ddec %.3f arcsec"
-                                % (time.time(), az, alt, dra_as, ddec_as))
-                        else:
-                            bits = []
-                            for frequency_mhz, _path, dra_as, ddec_as, az, alt in sorted(
-                                    corrections, key=lambda item: item[0]):
-                                bits.append(
-                                    "%d MHz az %s el %s dra %.3f ddec %.3f"
-                                    % (frequency_mhz, az, alt, dra_as, ddec_as))
-                            logger.info(
-                                "At %.1f, tip-tilt pointings: %s"
-                                % (time.time(), "; ".join(bits)))
-                    if pointings:
-                        self.control_instance.set_beam_pointings(
-                            pointings, degrees=True, load_time=t_mark+2, nominal=nominal)
-                    unmatched = groups.get(None)
-                    if unmatched:
-                        logger.warning(
-                            "tip-tilt subband name unavailable for %d pipelines; using uncorrected pointing"
-                            % len(unmatched))
-                        delays = self.control_instance._pointing_delays(
-                            nominal[0], nominal[1], degrees=True)
-                        for pol in range(NPOL):
-                            self.control_instance.set_beam_delays(
-                                delays, pol, load_time=t_mark+2, pipelines=unmatched)
+                    worst = self._tiptilt_update(
+                        blog, sc, obs, epoch, aa_nom, nominal, nominal_radec, t_mark,
+                        state, last_good, bad_since, grace)
+                    history.append((t_mark, worst))
                 
                 ## Find how much time we used and when we should sleep until
                 t_used = time.time() - t_mark
+                if t_used > self.update_interval:
+                    blog.warning(
+                        "pointing update took %.1f s, longer than the %g s update interval"
+                        % (t_used, self.update_interval))
+                elif t_used > LOAD_LEAD_SEC:
+                    blog.warning(
+                        "pointing update took %.1f s, longer than the %g s lead before "
+                        "delays load; this update loaded late" % (t_used, LOAD_LEAD_SEC))
                 t_sleep_until = t + self.update_interval - t_used
                 
                 ## Sleep to wait it out in increments of 0.01 s so that a control-C
@@ -848,6 +991,198 @@ class BeamTracker(object):
         except KeyboardInterrupt:
             # We gave up, end it now
             pass
+        finally:
+            self._log_track_end(blog, tiptilt, history, t_stop)
+
+    def _log_tiptilt_start(self, blog, duration, grace):
+        """Log the tip-tilt state at track start; return the initial state per subband."""
+
+        ctrl = self.control_instance
+        groups = ctrl._pipelines_by_subband()
+        frequencies = sorted(freq for freq in groups if freq is not None)
+        unmatched = ctrl._unmatched_pipeline_descriptions()
+        if unmatched:
+            blog.warning(
+                "tip-tilt cannot be applied to %d of %d pipelines (%s) because their "
+                "frequencies do not match a known subband; they will be pointed "
+                "without correction" % (len(unmatched), len(ctrl.pipelines), "; ".join(unmatched)))
+        if not frequencies:
+            blog.info(
+                "tip-tilt requested but NOT APPLIED: no pipelines on this beam match a "
+                "known subband")
+            return {}
+
+        now = time.time()
+        statuses = {freq: get_tiptilt_status(freq, now=now) for freq in frequencies}
+        valid = dict((f, s) for f, s in statuses.items() if s.reason is None)
+        invalid = dict((f, s) for f, s in statuses.items() if s.reason is not None)
+
+        missing_text = None
+        if invalid:
+            by_reason = {}
+            for freq, status in invalid.items():
+                by_reason.setdefault(status.reason, []).append(freq)
+            missing_text = "; ".join(
+                "%s MHz (%s)" % (_fmt_freqs(freqs), reason)
+                for reason, freqs in sorted(by_reason.items(), key=lambda item: min(item[1])))
+
+        if not valid:
+            blog.info(
+                "tip-tilt requested but NOT APPLIED: no valid map for %s; pointing "
+                "uncorrected until a map is published" % missing_text)
+        else:
+            by_path = {}
+            for freq, status in valid.items():
+                by_path.setdefault(status.path, []).append(status)
+            parts = []
+            for path in sorted(by_path, key=str):
+                group = by_path[path]
+                ages = [s.map_age_sec for s in group if s.map_age_sec is not None]
+                left = [s.expires_in_sec for s in group if s.expires_in_sec is not None]
+                parts.append("%s (%s MHz, map age %s, valid %s more)" % (
+                    path, _fmt_freqs(s.frequency_mhz for s in group),
+                    _fmt_sec(max(ages) if ages else None),
+                    _fmt_sec(min(left) if left else None)))
+            if missing_text:
+                parts.append("no valid map for " + missing_text)
+            blog.info(
+                "tip-tilt ENABLED: %d subbands, update every %g s, last good correction "
+                "held up to %g s; maps: %s"
+                % (len(frequencies), self.update_interval, grace, "; ".join(parts)))
+
+            soonest = None
+            for status in valid.values():
+                if status.expires_in_sec is None:
+                    continue
+                if soonest is None or status.expires_in_sec < soonest.expires_in_sec:
+                    soonest = status
+            if soonest is not None and soonest.expires_in_sec < duration:
+                expiring = [f for f, s in valid.items()
+                            if s.expires_in_sec is not None and s.expires_in_sec < duration]
+                blog.warning(
+                    "tip-tilt map for %s MHz expires in %.0f s but the track lasts %.0f s; "
+                    "corrections will be held for up to %.0f s, then lapse unless a new map "
+                    "is published"
+                    % (_fmt_freqs(expiring), soonest.expires_in_sec, duration, grace))
+
+        return dict((freq, TIPTILT_APPLIED if freq in valid else TIPTILT_UNCORRECTED)
+                    for freq in frequencies)
+
+    def _tiptilt_update(self, blog, sc, obs, epoch, aa_nom, nominal, nominal_radec, t_mark,
+                        state, last_good, bad_since, grace):
+        """Compute and command one tip-tilt pointing update; return its worst state."""
+
+        ctrl = self.control_instance
+        epoch_unix = float(epoch.utc.unix)
+        groups = ctrl._pipelines_by_subband()
+        now = time.time()
+        results = {}
+        for frequency_mhz in sorted(freq for freq in groups if freq is not None):
+            sample = get_tiptilt_sample(sc, frequency_mhz, location=obs)
+            if sample.reason is None:
+                current = TIPTILT_APPLIED
+                dra_as, ddec_as = sample.dra_arcsec, sample.ddec_arcsec
+                path, map_obstime = sample.path, sample.map_obstime_unix
+                last_good[frequency_mhz] = (dra_as, ddec_as, path, map_obstime)
+                bad_since.pop(frequency_mhz, None)
+            else:
+                first_bad = bad_since.setdefault(frequency_mhz, now)
+                held = last_good.get(frequency_mhz)
+                if held is not None and now - first_bad < grace:
+                    current = TIPTILT_HELD
+                    dra_as, ddec_as, path, map_obstime = held
+                else:
+                    current = TIPTILT_UNCORRECTED
+                    dra_as, ddec_as = 0.0, 0.0
+                    path, map_obstime = sample.path, None
+            results[frequency_mhz] = {
+                "state": current,
+                "reason": sample.reason,
+                "dra": float(dra_as),
+                "ddec": float(ddec_as),
+                "path": path,
+                "map_age": None if map_obstime is None else float(now - map_obstime),
+            }
+
+        _log_tiptilt_transitions(blog, state, results, grace)
+
+        pointings = {}
+        radec_by = {}
+        for frequency_mhz, result in results.items():
+            if result["dra"] == 0.0 and result["ddec"] == 0.0:
+                aa = aa_nom
+                radec = nominal_radec
+            else:
+                sc_pt = apply_fk5_offsets(sc, result["dra"], result["ddec"])
+                aa = sc_pt.transform_to(AltAz(obstime=epoch, location=obs))
+                radec = (float(sc_pt.ra.deg), float(sc_pt.dec.deg))
+            result["az"], result["alt"] = aa.az, aa.alt
+            pointings[frequency_mhz] = (float(aa.az.deg), float(aa.alt.deg))
+            if radec is not None:
+                radec_by[frequency_mhz] = radec
+
+        if results:
+            worst = max((r["state"] for r in results.values()), key=lambda s: _STATE_RANK[s])
+        else:
+            worst = TIPTILT_UNCORRECTED
+        _log_tiptilt_update(blog, results)
+
+        unmatched = groups.get(None)
+        if not pointings:
+            # Nothing can be matched to a map: point every pipeline uncorrected.
+            ctrl.set_beam_pointing(
+                nominal[0], nominal[1], degrees=True, load_time=t_mark+LOAD_LEAD_SEC,
+                nominal=nominal, epoch_unix=epoch_unix, nominal_radec=nominal_radec,
+                tiptilt={"status": TIPTILT_UNCORRECTED, "reason": "no named subbands"})
+            return worst
+
+        tiptilt_info = {
+            "status": worst,
+            "by_frequency_mhz": dict(
+                (str(freq), {
+                    "status": r["state"],
+                    "reason": r["reason"],
+                    "dra_arcsec": r["dra"],
+                    "ddec_arcsec": r["ddec"],
+                    "map_path": r["path"],
+                    "map_age_sec": r["map_age"],
+                })
+                for freq, r in sorted(results.items())),
+        }
+        ctrl.set_beam_pointings(
+            pointings, degrees=True, load_time=t_mark+LOAD_LEAD_SEC, nominal=nominal,
+            epoch_unix=epoch_unix, nominal_radec=nominal_radec,
+            radec_by_frequency_mhz=radec_by, tiptilt=tiptilt_info)
+        if unmatched:
+            blog.debug(
+                "tip-tilt: %d pipelines without a known subband pointed uncorrected"
+                % len(unmatched))
+            delays = ctrl._pointing_delays(nominal[0], nominal[1], degrees=True)
+            for pol in range(NPOL):
+                ctrl.set_beam_delays(
+                    delays, pol, load_time=t_mark+LOAD_LEAD_SEC, pipelines=unmatched)
+        return worst
+
+    def _log_track_end(self, blog, tiptilt, history, t_stop):
+        """Log a one-line summary when a track ends."""
+
+        if not tiptilt:
+            blog.info("track ended (tip-tilt disabled)")
+            return
+        n = len(history)
+        counts = dict((s, 0) for s in _STATE_RANK)
+        not_full_sec = 0.0
+        t_end = min(time.time(), t_stop)
+        for i, (t0, worst) in enumerate(history):
+            counts[worst] = counts.get(worst, 0) + 1
+            t1 = history[i + 1][0] if i + 1 < n else t_end
+            if worst != TIPTILT_APPLIED:
+                not_full_sec += max(0.0, t1 - t0)
+        blog.info(
+            "tip-tilt track ended: applied %d/%d updates, held %d, uncorrected %d "
+            "(%.0f s not fully corrected)"
+            % (counts[TIPTILT_APPLIED], n, counts[TIPTILT_HELD],
+               counts[TIPTILT_UNCORRECTED], not_full_sec))
 
 
 def create_and_calibrate(beam, servers=None, nserver=8, npipeline_per_server=4,

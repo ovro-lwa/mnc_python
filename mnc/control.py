@@ -172,18 +172,39 @@ class Controller():
         for adr in aconf['adrs']:
             ma.load_cfg(adr, preset)
 
-    def start_fengine(self, snap2names=None, initialize=False, program=False, loadprogram=False, updatesettings=True, fpg_file='default'):
-        """ Start the fengines on all snap2s.
+    def start_fengine(self, snap2names=None, initialize=True, program=False, fpg_file=None, force=False,
+                      updatesettings=True, loadprogram=None, settings_file=None, time_of_day=None):
+        """ Start the fengines on all snap2s with lwa_f cold_start_from_config.
+        Terms follow lwa_f (Snap2Fengine.cold_start and Snap2Fengine.program):
+
+        initialize (default) resets all firmware blocks to a known state and relocks
+        timing to the sync/PPS distribution. No ADC link training. Sufficient for routine use.
+        program reboots the FPGA from the image already in flash, trains the ADC->FPGA links,
+        then initializes. Use when boards are unresponsive or initialize is not enough.
+        fpg_file, if given ('default' for the standard image, or a path to a .fpg file), is
+        uploaded with Snap2Fengine.program(fpgfile=..., force=force) before programming.
+        The upload is skipped if the flash already holds a bitstream with the same md5sum.
+        force rewrites flash even if the bitstream already matches. Only applies with fpg_file.
+        updatesettings will load the default settings file afterwards.
+        settings_file is loaded instead of the automatic selection; time_of_day
+        ('day' or 'night') forces the automatic selection, otherwise the
+        settings appropriate for the current time of day are chosen
+        automatically (day/night by computed sun altitude).
+        loadprogram is deprecated; use fpg_file instead.
+
         snap2names argument allows a list of board names (e.g., ['snap02']), but defaults configuration file.
-        Optionally can initialize and program, which will also run cold_start method regardless of current state.
         The config_file used should be available to the pipeline@lwacalimxx user (e.g., /home/pipeline/proj/lwa-shell/mnc_python/config/lwa...*yaml).
-        program first loads an .fpg file with the existing lwa_f Snap2Fengine.program(fpgfile=...)
-        method (via etcd), then cold-starts so ADC training and sync still run.
-        loadprogram is the same upload step, using fpg_file.
-        fpg_file may be 'default' (the standard image), None (treated as default
-        when programming), or a path to a .fpg file.
-        updatesettings will load the default settings file after initialization or programming.
         """
+
+        if loadprogram is not None:
+            warnings.warn('loadprogram argument in start_fengine is deprecated. Use fpg_file instead.',
+                          DeprecationWarning, 2)
+            fpg_file = (fpg_file or 'default') if loadprogram else None
+
+        upload = fpg_file is not None
+        if force and not upload:
+            logger.warning('force only applies when uploading an fpg_file. Ignoring.')
+            force = False
 
         fconf = self.conf['fengines']
         if snap2names is None:
@@ -196,8 +217,10 @@ class Controller():
         ec = snap2_feng_etcd_client.Snap2FengineEtcdControl()
         is_programmed = ec.send_command(0, 'fpga', 'is_programmed', n_response_expected=11)
 
-        do_program = program or loadprogram
-        if initialize or do_program:
+        do_program = program or upload
+        if not (initialize or do_program):
+            logger.info('Neither initialize nor program requested. Not starting f-engines.')
+        else:
             if len(is_programmed) != 11:
                 if do_program:
                     logger.warning(
@@ -209,23 +232,22 @@ class Controller():
 
             resp = ec.send_command(0, 'controller', 'stop_poll_stats_loop')
 
-            if do_program:
-                if fpg_file in (None, 'default'):
+            if upload:
+                if fpg_file == 'default':
                     fpg_file = FPG_FILE
-                logger.info(f"Loading fpg file {fpg_file} onto all SNAP2 boards")
-                # Existing lwa_f method: Snap2Fengine.program(fpgfile=..., force=True)
+                logger.info(f"Loading fpg file {fpg_file} onto all SNAP2 boards (force={force})")
                 resp = ec.send_command(
                     0, 'feng', 'program',
                     timeout=90 * 11,
                     n_response_expected=11,
-                    kwargs={'fpgfile': fpg_file, 'force': True},
+                    kwargs={'fpgfile': fpg_file, 'force': force},
                 )
                 if len(resp) < 11:
                     raise RuntimeError('program failed. Check fengine etcd service logs.')
 
             start_kwargs = {
                 'config_file': self.config_file,
-                'program': program or do_program,
+                'program': do_program,
                 'initialize': initialize or do_program,
             }
             snap01_timeout = 120
@@ -253,7 +275,7 @@ class Controller():
                 raise RuntimeError('Not all SNAPs programmed. Check logs.')
 
             if updatesettings:
-                settings.update()
+                settings.update(filename=settings_file, time_of_day=time_of_day)
 
     def status_fengine(self):
         """ Use snap2 etcd client to poll for stats on each fengine.
@@ -359,7 +381,7 @@ class Controller():
     def control_bf(self, num=1, coord=None, coordtype='celestial', targetname=None,
                    track=True, uvweight: Union[str, Callable[[float], float]]='core',
                    flag_ants: Union[str, List[str]]='caltable',
-                   beam_gain=1, duration=0, tiptilt=False):
+                   beam_gain=1, duration=0, tiptilt=False, tiptilt_grace_sec=None):
         """ Point and track beamformers.
         num refers to the beamformer number (1 through 8).
         If track=True, target is treated as celestial coords or by target name
@@ -371,6 +393,9 @@ class Controller():
         duration is time to track in seconds (0 means 12 hrs).
         tiptilt defaults to False and tracks without a tip-tilt shift.  Set
         it True to apply a published map for each subband, when one is available.
+        tiptilt_grace_sec is how long a subband keeps its last good correction
+        after its map stops being usable.  None uses
+        conf['xengines']['tiptilt_grace_sec'] when set, else 600 s.
         target can be:
          - source name ('zenith', 'sun') or
          - tuple of (ra, dec) in (hourangle, degrees).
@@ -425,10 +450,15 @@ class Controller():
         # track
         if track:
             t = xengine_beamformer_control.BeamTracker(self.bfc[num], update_interval=self.conf['xengines']['update_interval'])
+            if tiptilt_grace_sec is None:
+                tiptilt_grace_sec = self.conf['xengines'].get(
+                    'tiptilt_grace_sec', xengine_beamformer_control.DEFAULT_TIPTILT_GRACE_SEC)
             if targetname is not None:
-                t.track(targetname, duration=duration, tiptilt=tiptilt)
+                t.track(targetname, duration=duration, tiptilt=tiptilt,
+                        tiptilt_grace_sec=tiptilt_grace_sec)
             elif ra is not None:
-                t.track(ra, dec=dec, duration=duration, tiptilt=tiptilt)
+                t.track(ra, dec=dec, duration=duration, tiptilt=tiptilt,
+                        tiptilt_grace_sec=tiptilt_grace_sec)
             else:
                 logging.info(f'Beam {num}: Not tracking for azel input')
         else:
@@ -458,7 +488,30 @@ class Controller():
             raise RuntimeError(msg)
 
         logger.info('Starting X-engine and configuring for visibilities.')
-        self.pcontroller.start_pipelines(timeout=timeout)
+        # Pass etcdhost so GPU-side start_pipeline does not use its hardcoded default.
+        logger.info('start_xengine: launching pipelines with etcdhost=%s' % self.etcdhost)
+        for pl in self.pcontroller.pipelines:
+            logger.info('start_xengine: start_pipeline host=%s xid=%s etcdhost=%s' % (pl.host, pl.pipeline_id, self.etcdhost))
+            pl.corr_interface.send_command(
+                pl.host,
+                cmd='start_pipeline',
+                block='xctrl',
+                xid=pl.pipeline_id,
+                etcdhost=self.etcdhost,
+            )
+        t0 = time.time()
+        while True:
+            try:
+                time.sleep(1)
+                if self.pcontroller.pipelines_are_up():
+                    time.sleep(2)
+                    logger.info('Pipelines all appear to be ready after %.1f seconds' % (time.time() - t0))
+                    break
+            except Exception:
+                pass
+            if time.time() - t0 > timeout:
+                logger.warning('Timeout waiting for pipelines to come up after %.1f seconds' % timeout)
+                break
         try:
             self.pcontroller.configure_corr(dest_ip=self.x_dest_corr_ip, dest_port=self.x_dest_corr_slow_port)  # iterates over all slow corr outputs
         except KeyError:

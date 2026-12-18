@@ -18,7 +18,7 @@ def main():
                         help ='Path to cable delay csv file')
     parser.add_argument('--adcclk', type=int, default=196000000,
                         help ='ADC clock rate in Hz')
-    parser.add_argument('--etcdhost', type=str, default='etcdv3service.sas.pvt',
+    parser.add_argument('--etcdhost', type=str, default='etcdv3.sas.pvt',
                         help ='Hostname of server providing ETCD store')
     args = parser.parse_args()
 

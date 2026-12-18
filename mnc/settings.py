@@ -12,10 +12,18 @@ from mnc import myarx as a
 from mnc import common
 from lwa_antpos import mapping
 from observing import obsstate
+from observing.daynight import SUN_ALT_THRESHOLD_DEG
 
 DATAPATH = '/home/pipeline/opsdata'
 DAYONLY = True
 SETTINGS_LOG_NAME = 'arxAndF-settings.log'
+
+# Fixed default settings files (basenames in DATAPATH) per time of day. Also used by
+# the "settings" service (~pipeline/opsdata/switchsetting_fixed_utc.py).
+DEFAULT_SETTINGS = {
+    'day': '20251120a-settingsAll-day-FW7p5.mat',
+    'night': '20251120a-settingsAll-night-FW7p5.mat',
+}
 
 
 @contextmanager
@@ -37,11 +45,137 @@ def settings_log_lock(path=DATAPATH, exclusive=True):
 LIST_SETTINGS = sorted([(fn, os.path.basename(fn).split('-')[0]) for fn in glob.glob(DATAPATH + '/*settings*mat')], key=lambda x: x[1])
 if len(LIST_SETTINGS):
     if DAYONLY:
-        LATEST_SETTINGS = [l[0] for l in LIST_SETTINGS if 'day' in l[0]][-1]
+        LATEST_SETTINGS = [l[0] for l in LIST_SETTINGS if 'day' in os.path.basename(l[0])][-1]
     else:
         LATEST_SETTINGS = LIST_SETTINGS[-1][0]
 else:
     LATEST_SETTINGS = None
+
+# LATEST_SETTINGS is the legacy import-time day-only pick kept for backward
+# compatibility (callers holding it explicitly). New callers should use
+# default_settings_filename() instead, which selects the file matching the
+# current time of day.
+LEGACY_DEFAULT = LATEST_SETTINGS
+
+
+def _latest_file_for_kind(kind):
+    """Return the latest settings file whose basename contains `kind` ('day'/'night'), or None."""
+    matches = [fn for fn, _ in LIST_SETTINGS if kind in os.path.basename(fn)]
+    return matches[-1] if matches else None
+
+
+def default_file_for_kind(kind):
+    """Return the full path of the fixed default settings file for 'day'/'night', or None if missing."""
+    path = os.path.join(DATAPATH, DEFAULT_SETTINGS[kind])
+    if os.path.exists(path):
+        return path
+    logger.warning('Default %s settings file not found: %s', kind, path)
+    return None
+
+
+def latest_day_settings():
+    """Return the latest day settings file, or None if none exist."""
+    return _latest_file_for_kind('day')
+
+
+def latest_night_settings():
+    """Return the latest night settings file, or None if none exist."""
+    return _latest_file_for_kind('night')
+
+
+def _sun_alt_deg(when=None):
+    """Return the sun altitude (degrees) at `when` (UTC), or None if unavailable.
+
+    Same approach as the fixed-LST calibration scheduler
+    (/opt/devel/solarpipe/operation/lst_caltable_service.py): OVRO station
+    from lwa_antpos + astropy, with UT1-UTC fixed to 0 (the deployed astropy
+    has no IERS table covering 2026). Imports are lazy so this works in
+    environments without astropy.
+    """
+    try:
+        import astropy.units as u
+        from astropy.coordinates import AltAz, EarthLocation, get_body
+        from astropy.time import Time
+        from astropy.utils import iers
+        from lwa_antpos.station import Station
+
+        iers.conf.auto_download = False
+        station = Station('ovro')
+        obs = EarthLocation.from_geocentric(*station.ecef, unit=u.m)
+
+        t = Time(when) if when is not None else Time.now()
+        t.delta_ut1_utc = 0.0
+
+        sc = get_body('sun', t, location=obs)
+        return sc.transform_to(AltAz(obstime=t, location=obs)).alt.deg
+    except Exception as exc:
+        logger.warning('Could not compute sun altitude: %s', exc)
+        return None
+
+
+def _last_loaded_settings_file():
+    """Return the path of the last settings loaded (recorded in obsstate), or None."""
+    try:
+        last = obsstate.read_latest_setting()
+    except Exception as exc:
+        logger.warning('Could not read last-loaded setting from obsstate: %s', exc)
+        return None
+    if not isinstance(last, dict):
+        return None
+    name = last.get('filename')
+    if not name:
+        return None
+    path = str(name)
+    if not os.path.isabs(path):
+        path = os.path.join(DATAPATH, os.path.basename(path))
+    if not os.path.exists(path):
+        logger.warning('Last-loaded settings file does not exist: %s', path)
+        return None
+    return path
+
+
+def default_settings_filename(time_of_day=None, now=None):
+    """Pick the settings file appropriate for `now` (default: now).
+
+    The day/night file is the fixed default in DEFAULT_SETTINGS.
+
+    Precedence:
+      1. `time_of_day` ('day' or 'night') — forced selection;
+      2. computed sun altitude at `now` (day if above SUN_ALT_THRESHOLD_DEG, else night);
+      3. last-loaded setting recorded in obsstate (auto mode only);
+      4. None (caller reports a clear error).
+
+    Returns a path, or None if nothing suitable exists.
+    """
+    if time_of_day is not None:
+        if time_of_day not in ('day', 'night'):
+            raise ValueError(
+                "time_of_day must be 'day', 'night', or None (got %r)" % (time_of_day,)
+            )
+        candidate = default_file_for_kind(time_of_day)
+        if candidate is not None:
+            logger.info('Selected %s settings (forced): %s', time_of_day, candidate)
+            return candidate
+        logger.warning('No %s settings file found (forced); not falling back to another time of day', time_of_day)
+        return None
+
+    alt = _sun_alt_deg(now)
+    if alt is None:
+        logger.info('Sun altitude unavailable; using last-loaded setting')
+        return _last_loaded_settings_file()
+
+    kind = 'day' if alt > SUN_ALT_THRESHOLD_DEG else 'night'
+    candidate = default_file_for_kind(kind)
+    if candidate is not None:
+        logger.info('Selected %s settings (sun alt %.1f deg): %s', kind, alt, candidate)
+        return candidate
+
+    last = _last_loaded_settings_file()
+    if last is not None:
+        logger.warning('No %s settings file found; using last-loaded setting %s', kind, last)
+        return last
+    logger.warning('No %s settings file available and no last-loaded setting found', kind)
+    return None
 
 # Constants
 DELAY_OFFSET = 10 # minimum delay
@@ -88,11 +222,20 @@ class Settings():
     Ultimately, can be generalized to include etcd reading.
     """
 
-    def __init__(self, filename=LATEST_SETTINGS):
-        """ Read configuration data file """
+    def __init__(self, filename=None):
+        """ Read configuration data file.
 
-        self.filename = filename
-        self.read_settings(filename=filename)
+        If filename is None, the file appropriate for the current time of
+        day is selected automatically (see default_settings_filename).
+        """
+
+        self.filename = filename if filename is not None else default_settings_filename()
+        if self.filename is None:
+            raise RuntimeError(
+                'No settings file found. Provide one explicitly '
+                '(--settings) or make sure day/night settings exist under %s.' % DATAPATH
+            )
+        self.read_settings(filename=self.filename)
 
     def read_settings(self, filename=None, filenum=None):
         """ Reads a settings file defined by full path or a time-sorted index (use list_settings to print them in order)
@@ -350,7 +493,19 @@ class Settings():
             print(time.asctime(time.gmtime(t)), t, getpass.getuser(), os.path.basename(self.filename), self.config['time'], sep='\t',file=f)
 
 
-def update(filename=LATEST_SETTINGS):
+def update(filename=None, time_of_day=None):
+    """ Load ARX and F-engine settings and record them in the log/obsstate.
+
+    `filename` forces an explicit file; passing both `filename` and
+    `time_of_day` is an error (they cannot both drive the selection).
+    With no filename, the settings appropriate for now are chosen
+    automatically (day/night by computed sun altitude); pass
+    `time_of_day='day'`/`'night'` to force the selection.
+    """
+    if filename is not None and time_of_day is not None:
+        raise ValueError('filename and time_of_day cannot both be given')
+    if filename is None:
+        filename = default_settings_filename(time_of_day=time_of_day)
     settings = Settings(filename=filename)
     # watch out for the order of load_arx and load_feng, load_feng currently calls feeOff through ARX.
     settings.load_arx()

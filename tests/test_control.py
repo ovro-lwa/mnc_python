@@ -135,33 +135,81 @@ class TestStartFengineLoadProgram(unittest.TestCase):
             settings=MagicMock(),
         ), etcd
 
-    def test_program_passes_fpg_file_to_cold_start(self):
+    def _run(self, **kwargs):
         calls = []
 
-        def send_command(fid, block, cmd, **kwargs):
-            calls.append((fid, block, cmd, kwargs.get("kwargs", {}), kwargs.get("timeout")))
+        def send_command(fid, block, cmd, **kw):
+            calls.append((fid, block, cmd, kw.get("kwargs", {}), kw.get("timeout")))
             return _all_snaps()
 
         ctx, _etcd = self._patch_etcd(send_command)
         with ctx:
             with patch("mnc.control.time.sleep"):
-                self.controller.start_fengine(program=True, loadprogram=False)
+                self.controller.start_fengine(**kwargs)
+        return calls
+
+    def test_default_initializes_without_program(self):
+        calls = self._run()
+
+        cmds = [c[2] for c in calls]
+        self.assertNotIn("program", cmds)
+        cold_starts = [c for c in calls if c[2] == "cold_start_from_config"]
+        self.assertEqual(len(cold_starts), 11)
+        self.assertTrue(cold_starts[0][3]["initialize"])
+        self.assertFalse(cold_starts[0][3]["program"])
+
+    def test_program_reboots_from_flash_without_upload(self):
+        calls = self._run(program=True)
+
+        self.assertNotIn("program", [c[2] for c in calls])
+        cold_starts = [c for c in calls if c[2] == "cold_start_from_config"]
+        self.assertEqual(cold_starts[0][0], 1)
+        self.assertTrue(cold_starts[0][3]["program"])
+        self.assertTrue(cold_starts[0][3]["initialize"])
+
+    def test_fpg_default_uploads_without_force(self):
+        calls = self._run(fpg_file="default")
 
         program_calls = [c for c in calls if c[2] == "program"]
         self.assertEqual(len(program_calls), 1)
         self.assertEqual(program_calls[0][0], 0)
         self.assertEqual(program_calls[0][1], "feng")
         self.assertEqual(program_calls[0][3]["fpgfile"], FPG_FILE)
-        self.assertTrue(program_calls[0][3]["force"])
+        self.assertFalse(program_calls[0][3]["force"])
 
         cold_starts = [c for c in calls if c[2] == "cold_start_from_config"]
-        self.assertTrue(cold_starts)
-        self.assertEqual(cold_starts[0][0], 1)
         self.assertTrue(cold_starts[0][3]["program"])
         self.assertNotIn("fpgfile", cold_starts[0][3])
 
         poll_restarts = [c for c in calls if c[2] == "start_poll_stats_loop"]
         self.assertEqual(len(poll_restarts), 1)
+
+    def test_force_is_passed_with_fpg(self):
+        calls = self._run(fpg_file="default", force=True)
+
+        program_calls = [c for c in calls if c[2] == "program"]
+        self.assertTrue(program_calls[0][3]["force"])
+
+    def test_force_without_fpg_is_ignored(self):
+        calls = self._run(program=True, force=True)
+
+        self.assertNotIn("program", [c[2] for c in calls])
+
+    def test_nothing_requested_is_noop(self):
+        calls = self._run(initialize=False)
+
+        self.assertNotIn("cold_start_from_config", [c[2] for c in calls])
+
+    def test_deprecated_loadprogram_maps_to_fpg_file(self):
+        with self.assertWarns(DeprecationWarning):
+            calls = self._run(loadprogram=True)
+        program_calls = [c for c in calls if c[2] == "program"]
+        self.assertEqual(program_calls[0][3]["fpgfile"], FPG_FILE)
+        self.assertFalse(program_calls[0][3]["force"])
+
+        with self.assertWarns(DeprecationWarning):
+            calls = self._run(program=True, loadprogram=False, fpg_file="default")
+        self.assertNotIn("program", [c[2] for c in calls])
 
     def test_program_continues_when_flash_header_unread(self):
         calls = []
@@ -175,12 +223,12 @@ class TestStartFengineLoadProgram(unittest.TestCase):
         ctx, _etcd = self._patch_etcd(send_command)
         with ctx:
             with patch("mnc.control.time.sleep"):
-                self.controller.start_fengine(program=True)
+                self.controller.start_fengine(fpg_file="default")
 
         self.assertIn("program", calls)
         self.assertIn("cold_start_from_config", calls)
 
-    def test_loadprogram_path_is_forwarded(self):
+    def test_fpg_path_is_forwarded(self):
         fpg_path = "/firmware/custom.fpg"
         calls = []
 
@@ -191,7 +239,7 @@ class TestStartFengineLoadProgram(unittest.TestCase):
         ctx, _etcd = self._patch_etcd(send_command)
         with ctx:
             with patch("mnc.control.time.sleep"):
-                self.controller.start_fengine(loadprogram=True, fpg_file=fpg_path)
+                self.controller.start_fengine(fpg_file=fpg_path)
 
         program_calls = [c for c in calls if c[2] == "program"]
         self.assertEqual(program_calls[0][3]["fpgfile"], fpg_path)
@@ -217,3 +265,40 @@ class TestStartFengineLoadProgram(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestStartFengineSettings(unittest.TestCase):
+    """start_fengine must pass settings_file/time_of_day through to settings.update()."""
+
+    def setUp(self):
+        self.controller = Controller.__new__(Controller)
+        self.controller.conf = {
+            "fengines": {"snap2s_inuse": ["snap01"]}
+        }
+        self.controller.config_file = "/tmp/lwa_config.yaml"
+
+    def _run(self, **kwargs):
+        etcd = MagicMock()
+        etcd.send_command.side_effect = lambda fid, block, cmd, **kw: {i: True for i in range(1, 12)}
+        settings_mock = MagicMock()
+        with patch("mnc.control.snap2_feng_etcd_client") as ec_mod, patch("mnc.control.settings", settings_mock), \
+                patch("mnc.control.time.sleep"):
+            ec_mod.Snap2FengineEtcdControl.return_value = etcd
+            self.controller.start_fengine(**kwargs)
+        return settings_mock
+
+    def test_settings_file_passed_through(self):
+        settings_mock = self._run(settings_file="/x.mat")
+        settings_mock.update.assert_called_once_with(filename="/x.mat", time_of_day=None)
+
+    def test_time_of_day_passed_through(self):
+        settings_mock = self._run(time_of_day="night")
+        settings_mock.update.assert_called_once_with(filename=None, time_of_day="night")
+
+    def test_default_selection_passed_through(self):
+        settings_mock = self._run()
+        settings_mock.update.assert_called_once_with(filename=None, time_of_day=None)
+
+    def test_updatesettings_false_skips_update(self):
+        settings_mock = self._run(updatesettings=False)
+        settings_mock.update.assert_not_called()

@@ -5,7 +5,7 @@ from astropy import time
 from dateutil.parser import parse
 
 store = dsa_store.DsaStore('/home/claw/code/dsa110-pyutils/dsautils/conf/etcdConfig_lwa.yml')
-# should connect to 'etcdv3service:2379' via conf file
+# should connect to 'etcdv3.sas.pvt:2379' via conf file
 
 # Setup by sshing to astm nodes, then
 # > glances -w

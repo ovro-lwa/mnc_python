@@ -67,16 +67,23 @@ Zero shift
     :func:`get_tiptilt` returns ``(0.0, 0.0)`` and does not raise when the key
     is missing, the value is unusable, the TTL has elapsed, the file cannot be
     read, the coordinate is outside the grid, or the interpolated sample is
-    non-finite. The first result is logged, and later results are logged when
-    the shift changes by more than ``0.001`` arcsec. Each fallback also logs a
-    warning with the reason and, when the publication names a file, that path
-    and ``frequency_mhz``.
+    non-finite. Logging state is kept per ``(beam, frequency_mhz)``. The first
+    result is logged, and later results are logged when the shift changes by
+    more than ``0.001`` arcsec. A fallback logs a warning with the reason and,
+    when the publication names a file, that path and ``frequency_mhz``. The
+    warning is repeated only when the reason changes.
+
+    :func:`get_tiptilt_sample` returns the same shift together with the
+    fallback reason, the map path, the map epoch, and the expiry time, and
+    does not log. Callers that keep their own state (the beam tracker) use it
+    to tell a real zero shift from a fallback.
 """
 
 import json
 import os
 import re
 import time
+from collections import namedtuple
 from threading import RLock
 from typing import Optional, Tuple
 
@@ -88,11 +95,34 @@ from scipy.interpolate import RegularGridInterpolator
 
 __all__ = [
     "TIPTILT_ETCD_KEY",
+    "TipTiltSample",
+    "TipTiltStatus",
     "set_tiptilt",
     "get_tiptilt",
+    "get_tiptilt_sample",
+    "get_tiptilt_status",
     "get_tiptilt_path",
     "apply_fk5_offsets",
 ]
+
+
+#: Result of :func:`get_tiptilt_sample`. ``reason`` is ``None`` when the shift
+#: came from a valid map; otherwise the shift is ``(0.0, 0.0)`` and ``reason``
+#: says why. ``az_deg``/``el_deg`` are the sample position at the map epoch
+#: (NaN when the map was not opened). ``map_obstime_unix`` is the map epoch and
+#: ``expires_unix`` is ``written_unix + ttl_sec`` (both ``None`` when unknown).
+TipTiltSample = namedtuple(
+    "TipTiltSample",
+    "dra_arcsec ddec_arcsec reason path frequency_mhz az_deg el_deg "
+    "map_obstime_unix expires_unix")
+
+#: Result of :func:`get_tiptilt_status`. ``reason`` is ``None`` when the
+#: publication is valid and the map file opens. ``expires_in_sec`` is negative
+#: once the TTL has elapsed. ``map_age_sec`` is ``now - map_obstime_unix``.
+#: Unknown values are ``None``.
+TipTiltStatus = namedtuple(
+    "TipTiltStatus",
+    "frequency_mhz path reason expires_in_sec map_obstime_unix map_age_sec")
 
 
 #: Provisional etcd key. This is the only place the path is spelled.
@@ -126,8 +156,10 @@ _FLOW_NAME = re.compile(
 
 _lock = RLock()
 _cache = {}
+# Logging state, keyed by (beam, frequency_mhz).
 _last_shift = {}
 _last_fallback = {}
+_NO_REASON_YET = object()
 
 
 class _InvalidMap(Exception):
@@ -283,7 +315,8 @@ def set_tiptilt(path, ttl_sec, frequency_mhz=None, client=None):
             etcd.close()
 
 
-def get_tiptilt(coord: SkyCoord, frequency_mhz, location: Optional[EarthLocation] = None, client=None) -> Tuple[float, float]:
+def get_tiptilt(coord: SkyCoord, frequency_mhz, location: Optional[EarthLocation] = None,
+                client=None, beam=None) -> Tuple[float, float]:
     """Return ``(dra_arcsec, ddec_arcsec)`` at ``coord`` for ``frequency_mhz``.
 
     ``coord`` is an Astropy ``SkyCoord``. ``frequency_mhz`` is the positive
@@ -298,26 +331,45 @@ def get_tiptilt(coord: SkyCoord, frequency_mhz, location: Optional[EarthLocation
     map for this frequency returns ``(0.0, 0.0)`` and logs the reason. A
     valid map published at a different frequency is not used. etcd errors
     are logged and also return zero. ``frequency_mhz`` must be a positive
-    ``int``; any other value raises ``ValueError``.
+    ``int``; any other value raises ``ValueError``. ``beam`` is an optional
+    beam number; it is included in log lines and keeps the logging state of
+    beams tracked at the same time separate.
+    """
+
+    sample = get_tiptilt_sample(coord, frequency_mhz, location=location, client=client)
+    return _report(
+        sample.dra_arcsec, sample.ddec_arcsec, sample.az_deg, sample.el_deg,
+        sample.reason, sample.path, sample.frequency_mhz, beam=beam)
+
+
+def get_tiptilt_sample(coord: SkyCoord, frequency_mhz, location: Optional[EarthLocation] = None,
+                       client=None) -> TipTiltSample:
+    """Return a :class:`TipTiltSample` at ``coord`` for ``frequency_mhz``.
+
+    Arguments match :func:`get_tiptilt`. The shift is the same value
+    :func:`get_tiptilt` returns, but nothing is logged, and the fallback
+    reason, map path, map epoch, and expiry time are returned with it.
     """
 
     if type(frequency_mhz) is not int or frequency_mhz <= 0:
         raise ValueError("frequency_mhz must be a positive integer")
 
+    nan = float("nan")
     record, reason = _read_record(client, frequency_mhz)
     path, recorded_frequency = _publication_fields(record)
     logged_frequency = recorded_frequency if type(recorded_frequency) is int else frequency_mhz
+    expires_unix = _expires_unix(record)
     if reason is not None:
-        return _report(0.0, 0.0, float("nan"), float("nan"), reason, path, logged_frequency)
+        return TipTiltSample(0.0, 0.0, reason, path, logged_frequency, nan, nan, None, expires_unix)
 
     try:
         grid = _cached_grid(record["path"], record["written_unix"])
     except _UnreadableFile as exc:
         detail = str(exc) if str(exc) else "unreadable file"
-        return _report(0.0, 0.0, float("nan"), float("nan"), detail, path, frequency_mhz)
+        return TipTiltSample(0.0, 0.0, detail, path, frequency_mhz, nan, nan, None, expires_unix)
     except _InvalidMap as exc:
         detail = str(exc) if str(exc) else "invalid map"
-        return _report(0.0, 0.0, float("nan"), float("nan"), detail, path, frequency_mhz)
+        return TipTiltSample(0.0, 0.0, detail, path, frequency_mhz, nan, nan, None, expires_unix)
 
     if location is None:
         location = _default_location()
@@ -326,11 +378,62 @@ def get_tiptilt(coord: SkyCoord, frequency_mhz, location: Optional[EarthLocation
     az = float(aa.az.deg)
     el = float(aa.alt.deg)
     dra, ddec, outside = grid.sample(az, el)
+    map_obstime = float(grid.obstime_unix)
     if outside:
-        return _report(0.0, 0.0, az, el, "outside map", path, frequency_mhz)
+        return TipTiltSample(0.0, 0.0, "outside map", path, frequency_mhz, az, el,
+                             map_obstime, expires_unix)
     if not (numpy.isfinite(dra) and numpy.isfinite(ddec)):
-        return _report(0.0, 0.0, az, el, "invalid sample", path, frequency_mhz)
-    return _report(dra, ddec, az, el, None, path, frequency_mhz)
+        return TipTiltSample(0.0, 0.0, "invalid sample", path, frequency_mhz, az, el,
+                             map_obstime, expires_unix)
+    return TipTiltSample(float(dra), float(ddec), None, path, frequency_mhz, az, el,
+                         map_obstime, expires_unix)
+
+
+def get_tiptilt_status(frequency_mhz, client=None, now=None) -> TipTiltStatus:
+    """Return a :class:`TipTiltStatus` for ``frequency_mhz`` without a target.
+
+    Unlike :func:`get_tiptilt_path`, this checks the TTL and opens the map so
+    the result says whether the publication can actually be used, how long it
+    stays valid, and how old the map is. Nothing is logged. ``now`` defaults
+    to ``time.time()``.
+    """
+
+    if type(frequency_mhz) is not int or frequency_mhz <= 0:
+        raise ValueError("frequency_mhz must be a positive integer")
+    if now is None:
+        now = time.time()
+    record, reason = _read_record(client, frequency_mhz)
+    path, _recorded_frequency = _publication_fields(record)
+    if not (isinstance(path, str) and os.path.isabs(path)):
+        path = None
+    expires_unix = _expires_unix(record)
+    expires_in = None if expires_unix is None else float(expires_unix - now)
+
+    map_obstime = None
+    if reason is None or reason == "expired":
+        try:
+            grid = _cached_grid(record["path"], record["written_unix"])
+            map_obstime = float(grid.obstime_unix)
+        except _UnreadableFile as exc:
+            if reason is None:
+                reason = str(exc) if str(exc) else "unreadable file"
+        except _InvalidMap as exc:
+            if reason is None:
+                reason = str(exc) if str(exc) else "invalid map"
+    map_age = None if map_obstime is None else float(now - map_obstime)
+    return TipTiltStatus(frequency_mhz, path, reason, expires_in, map_obstime, map_age)
+
+
+def _expires_unix(record):
+    """Return ``written_unix + ttl_sec`` from a validated record, or ``None``."""
+
+    if not isinstance(record, dict):
+        return None
+    try:
+        value = float(record["written_unix"]) + float(record["ttl_sec"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return value if numpy.isfinite(value) else None
 
 
 def get_tiptilt_path(frequency_mhz, client=None):
@@ -626,17 +729,27 @@ def _failure_detail(path, frequency_mhz):
     return " " + " ".join(parts)
 
 
-def _report(dra, ddec, az, el, reason, path=None, frequency_mhz=None):
+def _beam_prefix(beam):
+    return "" if beam is None else "Beam %s: " % beam
+
+
+def _report(dra, ddec, az, el, reason, path=None, frequency_mhz=None, beam=None):
     dra = float(dra)
     ddec = float(ddec)
+    key = (beam, frequency_mhz)
     with _lock:
-        if reason is not None:
+        previous_reason = _last_fallback.get(key, _NO_REASON_YET)
+        if reason is not None and reason != previous_reason:
             _logger().warning(
-                "tip-tilt unavailable (%s)%s; using zero shift"
-                % (reason, _failure_detail(path, frequency_mhz)))
-        _last_fallback[frequency_mhz] = reason
+                "%stip-tilt unavailable (%s)%s; using zero shift"
+                % (_beam_prefix(beam), reason, _failure_detail(path, frequency_mhz)))
+        elif reason is None and previous_reason not in (None, _NO_REASON_YET):
+            _logger().info(
+                "%stip-tilt available again%s"
+                % (_beam_prefix(beam), _failure_detail(path, frequency_mhz)))
+        _last_fallback[key] = reason
         shift = (dra, ddec)
-        previous = _last_shift.get(frequency_mhz)
+        previous = _last_shift.get(key)
         changed = previous is None
         if previous is not None:
             changed = (
@@ -644,8 +757,9 @@ def _report(dra, ddec, az, el, reason, path=None, frequency_mhz=None):
                 or abs(shift[1] - previous[1]) > _SHIFT_LOG_TOL_ARCSEC
             )
         if changed:
+            freq_text = "" if type(frequency_mhz) is not int else " for %d MHz" % frequency_mhz
             _logger().info(
-                "tip-tilt shift at az=%.3f deg, el=%.3f deg: dra=%.3f arcsec, ddec=%.3f arcsec"
-                % (az, el, dra, ddec))
-            _last_shift[frequency_mhz] = shift
+                "%stip-tilt shift%s at az=%.3f deg, el=%.3f deg: dra=%.3f arcsec, ddec=%.3f arcsec"
+                % (_beam_prefix(beam), freq_text, az, el, dra, ddec))
+            _last_shift[key] = shift
         return shift
